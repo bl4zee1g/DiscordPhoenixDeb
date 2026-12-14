@@ -32,57 +32,72 @@ jobs:
         run: |
           set -euo pipefail
 
-          android_version=$(curl -fsS --retry 3 https://tracker.vendetta.rocks/tracker/index | jq -r '.latest.alpha')
-          if ! [[ "$android_version" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Unexpected tracker version: $android_version" >&2
+          manifest=$(curl -fsS --retry 3 'https://updates.discord.com/distributions/phoenix/manifests/latest?platform=linux&arch=x64&channel=development')
+          linux_version=$(jq -r '.full.host_version | join(".")' <<<"$manifest")
+          linux_url=$(jq -r '.full.url' <<<"$manifest")
+          linux_sha256=$(jq -r '.full.package_sha256' <<<"$manifest")
+          if ! [[ "$linux_version" =~ ^[0-9]+(\.[0-9]+)+$ && "$linux_sha256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Unexpected desktop manifest: $manifest" >&2
+            exit 1
+          fi
+          if [[ "$linux_url" != "https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/$linux_version/full.distro" ]]; then
+            echo "Unexpected desktop package URL: $linux_url" >&2
             exit 1
           fi
 
-          # The latest release's APK asset name tells us which version is
+          # The latest release's .deb asset name tells us which version is
           # already published.
           previous_tag=""
-          previous_android=""
+          previous_linux=""
           previous_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
           if [ -n "$previous_tag" ]; then
             previous_assets=$(gh release view "$previous_tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-            previous_android=$(sed -nE 's/^discord-phoenix-([0-9]+)-arm64-v8a\.apk$/\1/p' <<<"$previous_assets" | head -n 1)
+            previous_linux=$(sed -nE 's/^discord-phoenix_([0-9]+\.[0-9.]+)_amd64\.deb$/\1/p' <<<"$previous_assets" | head -n 1)
           fi
 
-          if [ "$android_version" = "$previous_android" ]; then android_changed=false; else android_changed=true; fi
+          if [ "$linux_version" = "$previous_linux" ]; then changed=false; else changed=true; fi
 
           {
-            echo "android_version=$android_version"
-            echo "android_changed=$android_changed"
-            echo "tag=v$android_version"
+            echo "linux_version=$linux_version"
+            echo "linux_url=$linux_url"
+            echo "linux_sha256=$linux_sha256"
+            echo "changed=$changed"
+            echo "tag=v$linux_version"
           } >> "$GITHUB_OUTPUT"
 
       - name: Prepare the assets directory
-        if: steps.versions.outputs.android_changed == 'true'
+        if: steps.versions.outputs.changed == 'true'
         run: mkdir -p assets
 
-      - name: Build the Android APK
-        if: steps.versions.outputs.android_changed == 'true'
+      - name: Build the Linux app
+        if: steps.versions.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          node scripts/patchAndroid.ts \
-            --version "${{ steps.versions.outputs.android_version }}" \
-            --architecture arm64_v8a \
-            --density xxhdpi \
-            --language en \
-            --package com.discord \
-            --key src/web/workers/browser-signing-key.json \
-            --output "assets/discord-phoenix-${{ steps.versions.outputs.android_version }}-arm64-v8a.apk"
+          version="${{ steps.versions.outputs.linux_version }}"
+          curl -fsSL --retry 3 -o full.distro "${{ steps.versions.outputs.linux_url }}"
+          node scripts/patchDesktop.ts \
+            --platform linux \
+            --architecture x64 \
+            --input full.distro \
+            --sha256 "${{ steps.versions.outputs.linux_sha256 }}" \
+            --output "discord-phoenix-$version-linux-x64"
+          tar -czf "assets/discord-phoenix-$version-linux-x64.tar.gz" "discord-phoenix-$version-linux-x64"
+          node scripts/packageDeb.ts \
+            --input "discord-phoenix-$version-linux-x64" \
+            --version "$version" \
+            --output "assets/discord-phoenix_${version}_amd64.deb"
 
       - name: Publish the release
-        if: steps.versions.outputs.android_changed == 'true'
+        if: steps.versions.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          version="${{ steps.versions.outputs.linux_version }}"
           gh release create "${{ steps.versions.outputs.tag }}" assets/* \
-            --title "Discord Phoenix ${{ steps.versions.outputs.android_version }}" \
-            --notes "Android alpha ${{ steps.versions.outputs.android_version }} (new)."
+            --title "Discord Phoenix Linux $version" \
+            --notes "Linux x64 $version (new). The app ships as a tarball and a Debian package."
 
       - name: Nothing to release
-        if: steps.versions.outputs.android_changed == 'false'
-        run: echo "Android ${{ steps.versions.outputs.android_version }} is already released."
+        if: steps.versions.outputs.changed == 'false'
+        run: echo "Linux ${{ steps.versions.outputs.linux_version }} is already released."
